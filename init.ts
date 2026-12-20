@@ -1,7 +1,10 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 
-type Skill = { id: string; name: string; description?: string }
+type Skill = { id: string; name: string; description?: string; path?: string }
+type Backup = { id: string; date: string; key: string }
+type Plan = { action: string; ticket: string; id: string; source: string; dest: string; count?: number; mode?: string }
+type Result = Partial<Plan> & { error?: string; done?: boolean; refreshed?: boolean; backups?: Backup[] }
 type Group = { name: string; ids: string[] }
 type Folder = { name: string; skills: Skill[] }
 const other = "未分组"
@@ -35,6 +38,8 @@ export default plugin.defineWindow(ctx => {
   let skills: Skill[] = [], scope = "", revision = 0, loading = false, error = ""
   let editing = false, rename = "", remove = "", moving = "", detail = "", notice = ""
   let folded: string[] = [], opened = ""
+  let tools = false, busy = false, plan: Plan | null = null, backups: Backup[] | null = null
+  const writable = () => server.IsLocal() && server.CanWrite()
   const keyFor = (dir: string) => `${ctx.GetService("Servers").Current() || ""}|${dir}`
   const directory = () => app.Route().directory || composer.Directory() || ""
 
@@ -43,7 +48,7 @@ export default plugin.defineWindow(ctx => {
     const next = keyFor(dir)
     if (scope === next && !force) return
     if (scope !== next) {
-      skills = []; detail = moving = notice = ""; scope = next
+      skills = []; detail = moving = notice = ""; scope = next; tools = false; plan = backups = null
     }
     const version = ++revision
     loading = true; error = ""; update()
@@ -54,7 +59,7 @@ export default plugin.defineWindow(ctx => {
         if (version !== revision) return
         if (!r.ok || !Array.isArray(r.json?.data)) throw new Error("skill list")
         skills = r.json.data.filter(s => s && typeof s.id === "string" && s.id.length > 0)
-          .map(s => ({ id: s.id, name: s.name || s.id, description: (s.description || "").trim() }))
+          .map(s => ({ id: s.id, name: s.name || s.id, description: (s.description || "").trim(), path: s.path }))
           .sort((a, b) => a.id < b.id ? -1 : a.id === b.id ? 0 : 1)
       } catch {
         if (version === revision) error = skills.length ? "刷新失败，仍显示上次列表" : "读取失败，请检查连接后刷新"
@@ -71,7 +76,55 @@ export default plugin.defineWindow(ctx => {
   load(directory())
 
   function reset() {
+    tools = false; plan = backups = null
     editing = false; rename = remove = moving = notice = ""; name.SetText(""); update()
+  }
+  function manage(action: string, arg = "", dropped?: string) {
+    if (busy) return
+    const dir = directory(), current = scope, serverId = ctx.GetService("Servers").Current() || "local"
+    const ready = () => current === scope && keyFor(directory()) === current && writable()
+    if (!ready()) { notice = "仅支持本机可写服务，请检查当前项目。"; update(); return }
+    const pending = plan
+    if (action === "apply" && !pending) return
+    reset(); busy = true; update()
+    task.spawn(async () => {
+      try {
+        const input: Record<string, string> = { action }
+        if (action === "install") {
+          tools = true
+          let path: string | null | undefined = dropped
+          if (path === undefined) {
+            const ws = ctx.GetService("Workspace")
+            path = arg === "folder" ? await ws.PickDirectoryAsync({ title: "选择含 SKILL.md 的技能文件夹" })
+              : (await ws.PickFileAsync({ title: "选择技能 ZIP 或 Markdown", extensions: ["zip", "md"], multiple: false }))?.[0]
+          }
+          if (!path || !ready()) return
+          input.source = path
+        } else if (action === "remove") input.id = arg
+        else if (action === "restore") input.key = arg
+        else if (action === "apply" && pending) input.ticket = pending.ticket
+        const r = await server.RpcAsync<Result & {output?: Result}>("skill-shelf", "manage", input,
+          { server: serverId, directory: dir || undefined, timeout: 65 })
+        if (!ready()) return
+        const result = r.json?.output || r.json
+        if (!r.ok || !result) throw new Error("rpc")
+        if (result.error) notice = result.error
+        else if (result.done && pending) {
+          const verb = pending.action === "remove" ? "已卸载并备份" : pending.action === "restore" ? "已恢复" : "已安装"
+          notice = `${verb} @${pending.id}` + (result.refreshed === false ? "，请刷新技能列表" : "")
+          if (pending.action !== "remove") {
+            const group = store.Get().find(g => g.ids.includes(pending.id))?.name || other
+            folded = folded.filter(f => f !== group); search.SetText(""); detail = pending.id
+          } else detail = ""
+          load(dir, true)
+        } else if (result.backups) backups = result.backups
+        else if (result.ticket && result.action && result.id && result.source && result.dest) {
+          tools = false; plan = result as Plan
+        } else throw new Error("rpc result")
+      } catch {
+        if (current === scope) notice = "未收到管理服务的结果。请先刷新核对，再检查插件是否已启用并允许 server-rpc。"
+      } finally { busy = false; update() }
+    })
   }
   function edit(target: string) {
     reset(); editing = true; rename = target; name.SetText(target); update()
@@ -137,6 +190,11 @@ export default plugin.defineWindow(ctx => {
         button("插入", () => insert(s.id), "outline", "将 @" + s.id + " 插入草稿"),
       ]),
       expanded && hint(s.description || "暂无说明"),
+      expanded && (s.path && !s.path.startsWith("skill://") && writable()
+        ? ui.row({ w: "full", align: "center", gap: 6 }, [
+          ui.text("@" + s.id, { grow: 1, minW: 0, truncate: true, help: s.path, size: 12, color: "text-weak" }),
+          button("卸载", () => manage("remove", s.id), "outline", "查看卸载路径并确认"),
+        ]) : hint("只读技能 · 由系统、MCP 或远程服务提供")),
     ])
   }
   function groupRow(f: Folder, compact: boolean, filtering: boolean) {
@@ -158,6 +216,45 @@ export default plugin.defineWindow(ctx => {
     ])
   }
   function manager(groups: Group[]) {
+    if (busy) return hint("正在处理技能…")
+    if (plan) {
+      const p = plan, deleting = p.action === "remove"
+      const verb = deleting ? "卸载" : p.action === "restore" ? "恢复" : "安装"
+      return ui.col({ gap: 5, maxH: 230, scrollY: true }, [
+        ui.text(`${verb} @${p.id}` + (p.count ? ` · ${p.count} 个文件` : ""), { weight: "semibold", wrap: true }),
+        hint("来源：" + p.source), hint((deleting ? "备份至：" : "安装至：") + p.dest),
+        hint(deleting ? "将移走整个技能，影响所有项目。保留分组，可从「备份」恢复。"
+          : (p.mode === "md" ? "只安装此文件，不含附件。" : "") + "全局生效，请确认来源可信。"),
+        ui.row({ gap: 6 }, [button("确认" + verb, () => manage("apply"), deleting ? "danger" : "primary"), button("取消", reset)]),
+      ])
+    }
+    if (backups) return ui.col({ gap: 4 }, [
+      hint(backups.length ? "已卸载的技能 · 恢复时保留原分组" : "暂无已卸载的技能"),
+      ui.col({ maxH: 150, scrollY: true, gap: 3 }, backups.map(b =>
+        button(`恢复 @${b.id} · ${b.date}`, () => manage("restore", b.key), "outline"))),
+      button("返回", reset),
+    ])
+    if (tools) return ui.col({ w: "full", gap: 4 }, [
+      ui.frame({ key: "skill-import", direction: "col", w: "full", minH: 108, pad: 12, gap: 6,
+        align: "center", justify: "center", radius: 10, border: "border-strong", fill: "surface-1",
+        hover: "surface-hover", role: "button", label: "拖拽技能到这里，或点击导入", cursor: "pointer", focusable: true,
+        onPress: () => { if (tools) manage("install", "file") },
+        onFileDrop: e => {
+          if (!tools || busy) return
+          const paths = e.paths
+          if (!paths || paths.length !== 1 || !paths[0]) {
+            notice = "请一次拖入一个 ZIP、MD 文件或技能文件夹。"; update(); return
+          }
+          manage("install", "drop", paths[0])
+        },
+      }, [
+        ui.icon("cloud-upload", { size: 23, color: "text-interactive" }),
+        ui.text("拖拽技能到这里，或点击导入", { weight: "semibold", size: 13, color: "text-strong", wrap: true }),
+        hint("ZIP、MD 或含 SKILL.md 的文件夹"),
+      ]),
+      ui.row({ w: "full", gap: 4, align: "center" }, [button("选择文件夹", () => manage("install", "folder")),
+        ui.frame({ grow: 1 }, []), button("取消", reset)]),
+    ])
     if (editing) return ui.col({ gap: 6 }, [
       hint(rename ? "修改「" + rename + "」" : "新建分组"),
       ui.field({ editor: name, key: "name", placeholder: "输入分组名，回车保存", w: "full" }),
@@ -196,6 +293,11 @@ export default plugin.defineWindow(ctx => {
           compact && button("关闭", () => dialog.Close()),
         ]),
         ui.field({ key: compact ? "quick" : "search", editor, clearable: true, w: "full", placeholder: "搜索分组、技能或说明" }),
+        !compact && !busy && !tools && !plan && !backups && !editing && !moving && !remove && (writable()
+          ? ui.row({ gap: 6, align: "center" }, [
+            button("安装技能", () => { reset(); tools = true; update() }, "outline"),
+            button("备份", () => manage("backups")), hint("点技能名可卸载"),
+          ]) : hint("安装和卸载仅限本机可写服务")),
         !compact && manager(groups),
         !!notice && hint(notice),
         loading ? hint("读取技能中…") : error ? hint(error) : !here ? hint("项目已切换，请刷新列表")
